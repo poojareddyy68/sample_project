@@ -1,5 +1,8 @@
 package com.speechify;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /**
  *
  * Use the provided com.speechify.LRUCacheProviderTest in `src/test/java/LruCacheTest.java` to validate your
@@ -13,6 +16,24 @@ package com.speechify;
 
 public class LRUCacheProvider {
     public static <T> LRUCache<T> createLRUCache(CacheLimits options) {
-        throw new UnsupportedOperationException("Implement this function");
+        return new LRUCache<T>() {
+            private final Map<String, T> cache = new LinkedHashMap<>(16,0.75f,true){
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String,T> eldest){
+                    return size() > options.getMaxItemsCount();
+                }
+            };
+
+            @Override
+            public T get(String key) {
+                return cache.get(key);
+            }
+
+            @Override
+            public void set(String key, T value) {
+                cache.put(key,value);
+
+            }
+        };
     }
 }

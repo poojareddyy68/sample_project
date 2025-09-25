@@ -6,6 +6,7 @@ import java.time.LocalDate;
 import java.time.Period;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -13,12 +14,15 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 
 public class UserService {
-    private static final String DB_FILE = "db.json";
-    private final ObjectMapper objectMapper;
     private ClientRepository clientRepository;
+    private UserRepository userRepository;
+    private LRUCache<User> userLRUCache;
 
-    public UserService() {
-        this.objectMapper = new ObjectMapper();
+
+    public UserService(UserRepository userRepository, ClientRepository clientRepository, CacheLimits cacheLimits) {
+        this.userRepository = userRepository;
+        this.clientRepository = clientRepository;
+        this.userLRUCache=LRUCacheProvider.createLRUCache(cacheLimits);
     }
 
     public CompletableFuture<Boolean> addUser(
@@ -27,55 +31,41 @@ public class UserService {
             String email,
             LocalDate dateOfBirth,
             String clientId) {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                if (firstname == null || surname == null || email == null) {
-                    return false;
-                }
 
-                File dbFile = new File(DB_FILE);
-                if (!dbFile.exists()) {
-                    return false;
-                }
 
-                ObjectNode root = (ObjectNode) objectMapper.readTree(dbFile);
-                ArrayNode users = (ArrayNode) root.get("users");
+            if (firstname == null || surname == null || email == null) {
+                return CompletableFuture.completedFuture(false);
+            }
 
-                // Check if user with email already exists
-                for (int i = 0; i < users.size(); i++) {
-                    ObjectNode userNode = (ObjectNode) users.get(i);
-                    if (userNode.get("email").asText().equals(email)) {
-                        return false;
-                    }
-                }
 
-                // Check age
-                int age = Period.between(dateOfBirth, LocalDate.now()).getYears();
-                if (age < 21) {
-                    return false;
-                }
+            // Check age
+            int age = Period.between(dateOfBirth, LocalDate.now()).getYears();
+            if (age < 21) {
+                return CompletableFuture.completedFuture(false);
+            }
 
-                // Get client
-                clientRepository = new ClientRepository();
-                Client client = clientRepository.getById(clientId).join();
-                if (client == null) {
+
+            // Get client
+            clientRepository = new ClientRepository();
+            return clientRepository.getById(clientId).thenCompose(client -> {
+                if (client.isEmpty()) {
                     System.err.println("Client not found");
-                    return false;
+                    return CompletableFuture.completedFuture(false);
                 }
 
                 // Create user
                 User user = new User();
                 user.setId(UUID.randomUUID().toString());
-                user.setClient(client);
+                user.setClient(client.get());
                 user.setDateOfBirth(dateOfBirth);
                 user.setEmail(email);
                 user.setFirstname(firstname);
                 user.setSurname(surname);
 
                 // Set credit limit based on client
-                if ("VeryImportantClient".equals(client.getName())) {
+                if ("VeryImportantClient".equals(client.get().getName())) {
                     user.setHasCreditLimit(false);
-                } else if ("ImportantClient".equals(client.getName())) {
+                } else if ("ImportantClient".equals(client.get().getName())) {
                     user.setHasCreditLimit(true);
                     user.setCreditLimit(10000 * 2);
                 } else {
@@ -83,91 +73,33 @@ public class UserService {
                     user.setCreditLimit(10000);
                 }
 
-                // Add user to database
-                users.add(objectMapper.valueToTree(user));
-                objectMapper.writeValue(dbFile, root);
-                return true;
-            } catch (IOException e) {
-                return false;
-            }
-        });
+                return userRepository.save(user).thenApply(saved -> {
+                    if (saved) userLRUCache.set(user.getId(), user);
+                    return saved;
+                });
+            });
+
     }
 
     public CompletableFuture<Boolean> updateUser(User user) {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                if (user == null) {
-                    return false;
-                }
-
-                File dbFile = new File(DB_FILE);
-                if (!dbFile.exists()) {
-                    return false;
-                }
-
-                ObjectNode root = (ObjectNode) objectMapper.readTree(dbFile);
-                ArrayNode users = (ArrayNode) root.get("users");
-
-                // Find and update user
-                for (int i = 0; i < users.size(); i++) {
-                    ObjectNode userNode = (ObjectNode) users.get(i);
-                    if (userNode.get("id").asText().equals(user.getId())) {
-                        users.set(i, objectMapper.valueToTree(user));
-                        objectMapper.writeValue(dbFile, root);
-                        return true;
-                    }
-                }
-                return false;
-            } catch (IOException e) {
-                return false;
-            }
+        return userRepository.update(user).thenApply(saved -> {
+            if (saved) userLRUCache.set(user.getId(), user);
+            return saved;
         });
     }
 
     public CompletableFuture<List<User>> getAllUsers() {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                File dbFile = new File(DB_FILE);
-                if (!dbFile.exists()) {
-                    return new ArrayList<>();
-                }
-
-                ObjectNode root = (ObjectNode) objectMapper.readTree(dbFile);
-                ArrayNode users = (ArrayNode) root.get("users");
-                List<User> userList = new ArrayList<>();
-
-                for (int i = 0; i < users.size(); i++) {
-                    User user = objectMapper.treeToValue(users.get(i), User.class);
-                    userList.add(user);
-                }
-                return userList;
-            } catch (IOException e) {
-                return new ArrayList<>();
-            }
+        return userRepository.findAll().thenApply(users -> {
+            users.forEach(u->userLRUCache.set(u.getId(),u));
+            return users;
         });
     }
 
-    public CompletableFuture<User> getUserByEmail(String email) {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                File dbFile = new File(DB_FILE);
-                if (!dbFile.exists()) {
-                    return null;
-                }
+    public CompletableFuture<Optional<User>> getUserByEmail(String email) {
 
-                ObjectNode root = (ObjectNode) objectMapper.readTree(dbFile);
-                ArrayNode users = (ArrayNode) root.get("users");
-
-                for (int i = 0; i < users.size(); i++) {
-                    ObjectNode userNode = (ObjectNode) users.get(i);
-                    if (userNode.get("email").asText().equals(email)) {
-                        return objectMapper.treeToValue(userNode, User.class);
-                    }
-                }
-                return null;
-            } catch (IOException e) {
-                return null;
-            }
+        return userRepository.findByEmail(email).thenApply(user->{
+            user.ifPresent(u->userLRUCache.set(u.getId(),u));
+            return user;
         });
     }
 } 
